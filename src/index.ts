@@ -1,6 +1,6 @@
 export {
   tracingChannel,
   type OtelTracingChannelTransform,
-  type OtelTracingChannel,
 } from './tracingChannel';
+export { OtelChannel, type OtelChannelHandlers } from './otelChannel';
 export { setDebugFlag } from './utils';

@@ -1,6 +1,6 @@
 # otel-tracing-channel
 
-A lightweight wrapper around Node.js's `tracingChannel` that properly propagates OpenTelemetry context.
+A lightweight wrapper around Node.js's `tracingChannel` that properly propagates OpenTelemetry context and provides a simplified 2-hook subscribe API.
 
 ## The Problem
 
@@ -14,6 +14,8 @@ This package solves the problem by binding OpenTelemetry's internal `AsyncLocalS
 
 - The OpenTelemetry context is automatically propagated throughout the traced operation
 - Parent-child span relationships are maintained correctly
+
+Additionally, it provides a **simplified subscribe API** that reduces the native 5-hook model (`start`, `end`, `asyncStart`, `asyncEnd`, `error`) down to just **2 hooks** (`start` and `end`), eliminating common pitfalls like double span-ending and misleading sync `end` events.
 
 ## Installation
 
@@ -31,31 +33,26 @@ import { trace } from '@opentelemetry/api';
 
 // Create a channel with a transform function that creates your span
 const channel = tracingChannel('my-operation', (data) => {
-  // Create and return a span from the channel data
-  const span = trace.getTracer('my-app').startSpan('my-operation', {
-    attributes: {
-      userId: data.userId,
-      // ... other attributes from data
-    },
+  return trace.getTracer('my-app').startSpan('my-operation', {
+    attributes: { userId: data.userId },
   });
-
-  // Return OTEL Span
-  return span;
 });
 
-// Subscribe to events to handle span lifecycle
+// Simplified: just 2 hooks instead of 5
 channel.subscribe({
-  asyncEnd(data) {
-    // The span is available on data.span
-    data.span?.end();
+  start(data) {
+    // Optional: runs once at trace start
   },
-  error(data) {
-    data.span?.recordException(data.error);
+  end(data) {
+    // Fires once when async trace completes
+    // data.error is set if there was an error
+    if (data.error) data.span?.recordException(data.error);
     data.span?.end();
   },
 });
 
-await channel.tracePromise(
+// Use the native channel to trace operations
+await channel.native.tracePromise(
   async () => {
     // Your async work - OpenTelemetry context is properly propagated
     await doSomething();
@@ -85,13 +82,14 @@ const channel = tracingChannel('database:query', (data) => {
 });
 
 channel.subscribe({
-  asyncEnd: (data) => {
+  end(data) {
+    if (data.error) data.span?.recordException(data.error);
     data.span?.end();
   },
 });
 
 // Execute with automatic context propagation
-await channel.tracePromise(
+await channel.native.tracePromise(
   async () => {
     return await db.query('SELECT * FROM users');
   },
@@ -111,6 +109,9 @@ const existingChannel = nativeTracingChannel('my-channel');
 const wrappedChannel = tracingChannel(existingChannel, (data) =>
   createMySpan(data),
 );
+
+// Access the raw native channel via .native
+wrappedChannel.native; // === existingChannel
 ```
 
 ## API
@@ -124,7 +125,7 @@ Creates or wraps a tracing channel with OpenTelemetry context propagation.
 - `channelNameOrInstance`: Either a string channel name or an existing `TracingChannel` instance
 - `transformStart`: A function that receives the channel data and returns an OpenTelemetry `Span`
 
-**Returns:** A `TracingChannel` instance with OTel context binding
+**Returns:** An `OtelChannel` instance with simplified subscribe API and OTel context binding
 
 The `transformStart` function is called during the `start` event and:
 
@@ -133,33 +134,54 @@ The `transformStart` function is called during the `start` event and:
 - The returned span is automatically stored on `data.span` for access in event handlers
 - The span's context is automatically propagated throughout the traced operation
 
-### `TracingChannelTransform<TData>`
+### `channel.subscribe(handlers)`
 
-Type definition for the transform function:
+Subscribe with a simplified 2-hook API. Both handlers are optional:
+
+- `start(data)` — Fires once at trace start. Deduped across native `start`/`asyncStart` so you never get called twice.
+- `end(data)` — Fires when the async trace completes (maps to native `asyncEnd`). Check `data.error` for errors — no separate error handler needed.
+
+The span created in `transformStart` is available as `data.span` in both handlers.
+
+### `channel.unsubscribe(handlers)`
+
+Remove previously registered handlers. Pass the same object reference used in `subscribe()`.
+
+### `channel.native`
+
+Escape hatch that returns the raw Node.js `TracingChannel`. Use this for:
+
+- Calling `tracePromise()` / `traceSync()` to emit trace events
+- Subscribing to native hooks (`end`, `error`, etc.) for advanced use cases
 
 ```typescript
-type TracingChannelTransform<TData = any> = (data: TData) => Span;
+// Trace an async operation
+await channel.native.tracePromise(async () => { /* ... */ }, data);
+
+// Subscribe to native sync end hook if needed
+channel.native.subscribe({ end(data) { /* ... */ } });
 ```
 
-### `channel.subscribe(subscribers)`
+### `OtelChannelHandlers<TData>`
 
-Subscribe to channel events. All handlers are optional:
+Type definition for the simplified handlers:
 
-- `start(data)` - Called when operation starts
-- `asyncStart(data)` - Called for async operations
-- `asyncEnd(data)` - Called when async operation ends (good place to end spans)
-- `end(data)` - Called when operation ends
-- `error(data)` - Called on errors (access error via `data.error`)
+```typescript
+interface OtelChannelHandlers<TData> {
+  start?: (data: TData & { span?: Span }) => void;
+  end?: (data: TData & { span?: Span; error?: unknown; result?: unknown }) => void;
+}
+```
 
-The span created in `transformStart` is available as `data.span` in all handlers.
+### Hook Mapping
 
-### `channel.tracePromise(fn, context, ...args)`
-
-Execute an async function with tracing. Context is properly propagated.
-
-### `channel.traceSync(fn, context, ...args)`
-
-Execute a sync function with tracing. Context is properly propagated.
+| Native hook  | User hook | Behavior |
+|-------------|-----------|----------|
+| `start`     | `start`   | Always fires. Sets dedup flag |
+| `asyncStart`| `start`   | Only if `start` never fired (dedup) |
+| `end`       | *(skip)*  | Not mapped — fires before promise settles |
+| `asyncEnd`  | `end`     | Always fires. `data.error` present if errored |
+| `error`     | *(skip)*  | Not mapped — error info available via `data.error` in `end` |
 
 ## Debug Logging
 
@@ -213,6 +235,14 @@ interface QueryData {
 const channel = tracingChannel<QueryData>('db:query', (data) => {
   // data is typed as QueryData
   return createSpan(data.query, data.params);
+});
+
+channel.subscribe({
+  end(data) {
+    // data.query and data.params are typed
+    // data.span, data.error, data.result are also available
+    data.span?.end();
+  },
 });
 ```
 
