@@ -6,9 +6,14 @@ import { debugLog, isSpan } from './utils';
 /**
  * Transform function that creates a span from the channel data
  */
-export type TracingChannelTransform<TData = any> = (data: TData) => Span;
+export type OtelTracingChannelTransform<TData = any> = (data: TData) => Span;
 
 type WithSpan<TData = any> = TData & { span?: Span };
+
+export type OtelTracingChannel<
+  TData extends object = any,
+  TDataWithSpan extends object = WithSpan<TData>,
+> = TracingChannel<TData, TDataWithSpan>;
 
 /**
  * Creates a new tracing channel with proper context propagation
@@ -50,8 +55,8 @@ type WithSpan<TData = any> = TData & { span?: Span };
  */
 export function tracingChannel<TData extends object = any>(
   channelNameOrInstance: string | TracingChannel<TData, TData>,
-  transformStart: TracingChannelTransform<TData>,
-): TracingChannel<WithSpan<TData>, WithSpan<TData>> {
+  transformStart: OtelTracingChannelTransform<TData>,
+): OtelTracingChannel<TData, WithSpan<TData>> {
   // Get or create the channel
   const channel =
     typeof channelNameOrInstance === 'string'
