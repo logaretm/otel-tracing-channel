@@ -2,6 +2,7 @@ import { tracingChannel as nativeTracingChannel } from 'node:diagnostics_channel
 import type { TracingChannel } from 'node:diagnostics_channel';
 import { context, trace, type Span } from '@opentelemetry/api';
 import { debugLog, isSpan } from './utils';
+import { OtelChannel } from './otelChannel';
 
 /**
  * Transform function that creates a span from the channel data
@@ -10,53 +11,39 @@ export type OtelTracingChannelTransform<TData = any> = (data: TData) => Span;
 
 type WithSpan<TData = any> = TData & { span?: Span };
 
-export type OtelTracingChannel<
-  TData extends object = any,
-  TDataWithSpan extends object = WithSpan<TData>,
-> = TracingChannel<TData, TDataWithSpan>;
-
 /**
- * Creates a new tracing channel with proper context propagation
+ * Creates a new tracing channel with proper context propagation and a simplified subscribe API.
  *
  * @param channelNameOrInstance - Either a channel name string or an existing TracingChannel instance.
  * @param transformStart - Function that creates an OpenTelemetry span from the channel data.
- * @returns The tracing channel with OTel context bound
+ * @returns An OtelChannel wrapper with simplified 2-hook subscribe API
  *
  * @example
  * ```ts
  * import { tracingChannel } from 'otel-tracing-channel';
- * import * as Sentry from '@sentry/node';
+ * import { trace } from '@opentelemetry/api';
  *
- * const channel = tracingChannel(
- *   'some:channel:name',
- *   (data) => {
- *     return Sentry.startSpanManual(
- *       {
- *         name: 'my-operation',
- *         op: data.op,
- *         attributes: { key: data.key }
- *       },
- *       (span) => span
- *     );
- *   }
- * );
+ * const channel = tracingChannel('my-operation', (data) => {
+ *   return trace.getTracer('my-app').startSpan('my-operation');
+ * });
  *
- * // Use the channel
+ * // Simplified: 2 hooks instead of 5
  * channel.subscribe({
- *   asyncEnd: (data) => {
+ *   start(data) { /* runs once at trace start *​/ },
+ *   end(data) {
+ *     if (data.error) data.span?.recordException(data.error);
  *     data.span?.end();
  *   }
  * });
  *
- * await channel.tracePromise(async () => {
- *   // Your async work - context is automatically propagated!
- * }, { op: 'fetch', key: 'user-123' });
+ * // For advanced/sync use cases, access the raw channel:
+ * channel.native.subscribe({ end(data) { /* native sync end hook *​/ } });
  * ```
  */
 export function tracingChannel<TData extends object = any>(
   channelNameOrInstance: string | TracingChannel<TData, TData>,
   transformStart: OtelTracingChannelTransform<TData>,
-): OtelTracingChannel<TData, WithSpan<TData>> {
+): OtelChannel<TData> {
   // Get or create the channel
   const channel =
     typeof channelNameOrInstance === 'string'
@@ -72,7 +59,7 @@ export function tracingChannel<TData extends object = any>(
     if (!contextManager?._asyncLocalStorage) {
       debugLog('Could not access OpenTelemetry AsyncLocalStorage');
       debugLog('Context propagation will NOT work!');
-      return channel;
+      return new OtelChannel(channel);
     }
 
     const otelStorage = contextManager._asyncLocalStorage;
@@ -109,5 +96,5 @@ export function tracingChannel<TData extends object = any>(
     debugLog('Error setting up OTel context binding:', err);
   }
 
-  return channel;
+  return new OtelChannel(channel);
 }
